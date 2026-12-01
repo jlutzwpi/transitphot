@@ -635,9 +635,16 @@ home screen. The address stays the same between restarts.</p>
             f["epoch_bjd"] = repr(float(r0["pl_tranmid"]))
         if r0.get("pl_orbper") is not None:
             f["period"] = repr(float(r0["pl_orbper"]))
+        # Blank what wasn't found, so the previous target's value can't stay.
+        blank = [k for k in ("ra", "dec", "target_mag", "depth_ppm",
+                             "duration_hours", "epoch_bjd", "period")
+                 if k not in f]
+        f.update(dict.fromkeys(blank, ""))
         canonical = r0.get("pl_name") or name
         f["target_name"] = canonical
         note = f"Filled for {canonical}."
+        if blank:
+            note += f" NOT found, enter by hand: {', '.join(blank)}."
         if canonical != name.strip():
             note += f" (matched '{name.strip()}')"
         if cmp_ is not None:

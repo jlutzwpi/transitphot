@@ -14,7 +14,9 @@ Sources:
   * ExoClock: a timing-focused, community-refined ephemeris
   * Exoplanet Watch (NASA/JPL + AAVSO): fitted ephemerides including the
     observations submitted to the AAVSO exoplanet database
-  * ExoFOP TOI table: TESS ephemerides, for TOI targets only
+  * ExoFOP TOI table: TESS ephemerides, for TOI targets only. Unconfirmed
+    candidates are in none of the others, so for those it also supplies
+    the coordinates, depth and duration
 
 Each download is cached under ~/.transitphot/ephemeris, so a 503 from one
 service falls back to the last good copy instead of failing the lookup.
@@ -38,6 +40,7 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
+from xml.etree import ElementTree
 
 CACHE_DIR = Path.home() / ".transitphot" / "ephemeris"
 HEADERS = {"User-Agent": "transitphot"}
@@ -48,6 +51,8 @@ EPW_URL = ("https://epw.ipac.caltech.edu/results/datasets/"
            "exoplanet_watch_results.json")
 EXOFOP_URL = ("https://exofop.ipac.caltech.edu/tess/download_toi.php"
               "?sort=toi&output=csv")
+
+GAIA_TAP = "https://gaia.aip.de/tap/sync"
 
 # Sources disagreeing by more than this many minutes (and by more than
 # their combined uncertainty allows) trigger a warning.
@@ -78,6 +83,7 @@ def normalize_name(name: str) -> str:
     """
     n = re.sub(r"\s+", " ", str(name).strip())
     n = re.sub(r"(\d)\s*([a-hA-H])$", lambda m: f"{m[1]} {m[2].lower()}", n)
+    n = re.sub(r"^TOI[-\s]*(?=\d)", "TOI-", n, flags=re.I)
     m = re.match(r"([A-Za-z]+)(-.*)", n)
     if m and m[1].upper() in {"TOI", "WASP", "HAT", "KELT", "XO", "TRES",
                               "GPX", "QATAR", "KOI", "HATS", "NGTS", "COROT",
@@ -386,37 +392,92 @@ def exoplanet_watch(name: str, log=print) -> Ephemeris | None:
 
 
 def exofop_toi(name: str, ref_period: float | None,
-               log=print) -> Ephemeris | None:
+               log=print) -> tuple[dict | None, Ephemeris | None]:
     """
-    The TESS ephemeris for a 'TOI-NNNN x' planet. The planet letter does not
-    map reliably onto the .01/.02 suffix, so with several candidates on one
-    star, pick the one whose period matches the other sources.
+    The TESS parameters (pscomppars shape) and ephemeris for a 'TOI-NNNN x'
+    planet or 'TOI-NNNN.01' candidate. A candidate suffix names its row
+    exactly. A planet letter does not map reliably onto the suffix, so with
+    several candidates on one star, pick the one whose period matches the
+    other sources.
     """
-    m = re.match(r"\s*TOI[-\s]?(\d+)", name, re.I)
+    m = re.match(r"\s*TOI[-\s]?(\d+)(\.\d+)?", name, re.I)
     if not m:
-        return None
+        return None, None
     try:
         data, note = _cached("exofop_toi.csv", EXOFOP_URL, 1, 120, _csv_ok)
     except Exception as exc:                            # noqa: BLE001
         log(f"  ExoFOP unavailable ({exc})")
-        return None
+        return None, None
     rows = [r for r in csv.DictReader(io.StringIO(data.decode("utf-8", "replace")))
-            if r.get("TOI", "").split(".")[0] == m.group(1)]
+            if (r.get("TOI", "") == m.group(1) + m.group(2) if m.group(2)
+                else r.get("TOI", "").split(".")[0] == m.group(1))]
     if len(rows) > 1:
         if not ref_period:
-            return None
+            log("  ExoFOP lists several candidates on this star; give the "
+                "suffix: " + ", ".join(f"TOI-{r['TOI']}" for r in rows))
+            return None, None
         rows = [r for r in rows
                 if abs((_float(r.get("Period (days)")) or 0) - ref_period)
                 < 0.01 * ref_period]
     if len(rows) != 1:
-        return None
+        return None, None
     r = rows[0]
+    depth = _float(r.get("Depth (ppm)"))
+    lettered = re.search(r"\d\s*[A-Za-z]$", name.strip())
+    info = {"pl_name": name if lettered else f"TOI-{r['TOI']}",
+            "ra": sexagesimal_to_deg(r.get("RA"), hours=True),
+            "dec": sexagesimal_to_deg(r.get("Dec"), hours=False),
+            "tess_mag": _float(r.get("TESS Mag")),
+            "pl_trandur": _float(r.get("Duration (hours)")),
+            "pl_trandep": depth / 1e4 if depth else None,   # percent
+            "disposition": (r.get("TFOPWG Disposition") or "").strip()}
     t0, p = _float(r.get("Epoch (BJD)")), _float(r.get("Period (days)"))
     if not t0 or not p:
+        return info, None
+    return info, Ephemeris(f"ExoFOP TOI {r['TOI']}", t0, p,
+                           _float(r.get("Epoch (BJD) err")) or 0.0,
+                           _float(r.get("Period (days) err")) or 0.0, note)
+
+
+def gaia_g(ra: float, dec: float, tess_mag: float | None,
+           log=print) -> float | None:
+    """
+    Gaia G of the star at these coordinates. ExoFOP gives only the TESS
+    magnitude, which for a cool star is 0.6-1.2 mag brighter than G, and
+    everything downstream compares the target with Gaia G. The nearest
+    source within 5 arcsec whose G is plausible for the TESS magnitude wins,
+    so a faint neighbour is not taken for the target.
+    """
+    adql = ("SELECT ra, dec, phot_g_mean_mag FROM gaiadr3.gaia_source WHERE "
+            f"1=CONTAINS(POINT('ICRS', ra, dec), "
+            f"CIRCLE('ICRS', {ra:.6f}, {dec:.6f}, {5 / 3600:.6f}))")
+    url = GAIA_TAP + "?" + urllib.parse.urlencode({
+        "REQUEST": "doQuery", "LANG": "ADQL", "QUERY": adql})
+    try:
+        # AIP answers in VOTable whatever FORMAT asks for, and in plain text
+        # ("max connections reached") when busy, which a pause usually cures.
+        for delay in (5, 0):
+            data = _fetch(url, 30)
+            if b"<TABLEDATA" in data:
+                break
+            time.sleep(delay)
+        else:
+            said = data[:60].decode("utf-8", "replace").strip()
+            raise ValueError(f"no table in the answer: {said}")
+        found = []
+        for tr in ElementTree.fromstring(data).iterfind(
+                ".//{*}TABLEDATA/{*}TR"):
+            a, d, g = (_float(td.text) for td in tr.findall("{*}TD"))
+            if a is None or d is None or g is None:
+                continue
+            if tess_mag is not None and not -0.7 < g - tess_mag < 2.0:
+                continue
+            found.append((math.hypot((a - ra) * math.cos(math.radians(dec)),
+                                     d - dec), g))
+        return min(found)[1] if found else None
+    except Exception as exc:                            # noqa: BLE001
+        log(f"  Gaia magnitude unavailable ({exc})")
         return None
-    return Ephemeris(f"ExoFOP TOI {r['TOI']}", t0, p,
-                     _float(r.get("Epoch (BJD) err")) or 0.0,
-                     _float(r.get("Period (days) err")) or 0.0, note)
 
 
 def gather(name: str, log=print) -> tuple[dict | None, list[Ephemeris]]:
@@ -439,7 +500,7 @@ def gather(name: str, log=print) -> tuple[dict | None, list[Ephemeris]]:
     if epw:
         cands.append(epw)
     ref_p = next((c.period for c in cands), None)
-    fop = exofop_toi(canonical, ref_p, log)
+    fop_info, fop = exofop_toi(canonical, ref_p, log)
     if fop:
         # The archive keeps its own copy of the ExoFOP row; the direct one
         # is at least as fresh, so drop the copy when they match.
@@ -451,6 +512,24 @@ def gather(name: str, log=print) -> tuple[dict | None, list[Ephemeris]]:
     info = comp or ec_info
     if info is not None and comp is None:
         log("  planet parameters from ExoClock")
+    elif info is None and fop_info is not None:
+        # Unconfirmed candidates are not in pscomppars or ExoClock.
+        info = fop_info
+        disp = info["disposition"]
+        log(f"  planet parameters from ExoFOP (disposition "
+            f"{disp or 'none'})")
+        if disp in ("FP", "FA"):
+            log("  WARNING: ExoFOP lists this as a false positive or false "
+                "alarm")
+        elif disp in ("PC", "APC"):
+            log("  note: an unconfirmed candidate; AAVSO accepts only "
+                "confirmed planets, so expect its upload to be rejected")
+        if info["ra"] is not None and info["dec"] is not None:
+            info["sy_gaiamag"] = gaia_g(info["ra"], info["dec"],
+                                        info["tess_mag"], log)
+        if info.get("sy_gaiamag") is None and info["tess_mag"] is not None:
+            log(f"  no Gaia G found; magnitude left blank (TESS mag is "
+                f"{info['tess_mag']:.2f}, G is usually 0.4-1.2 fainter)")
     return info, cands
 
 

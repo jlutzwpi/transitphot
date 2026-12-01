@@ -395,8 +395,21 @@ class App(tk.Tk):
                 return
             self.vars[key].set(f"{val!r}" if isinstance(val, float)
                                else str(val))
-        put("ra", r0.get("ra"))
-        put("dec", r0.get("dec"))
+        # Blank what this lookup can't fill: the previous target's RA or
+        # depth left in place looks exactly like a result.
+        blank = [k for k, ok in (
+            ("ra", r0.get("ra") is not None),
+            ("dec", r0.get("dec") is not None),
+            ("target_mag", r0.get("sy_gaiamag") or r0.get("sy_vmag")),
+            ("depth_ppm", r0.get("pl_trandep") is not None),
+            ("duration_hours", r0.get("pl_trandur") is not None),
+            ("epoch_bjd", r0.get("pl_tranmid") is not None),
+            ("period", r0.get("pl_orbper") is not None)) if not ok]
+        for k in blank:
+            self.vars[k].set("")
+        # put's six significant figures would round an RA >= 100 deg to 3.6"
+        put_exact("ra", r0.get("ra"))
+        put_exact("dec", r0.get("dec"))
         put("target_mag", r0.get("sy_gaiamag") or r0.get("sy_vmag"))
         put_exact("period", r0.get("pl_orbper"))
         put_exact("epoch_bjd", r0.get("pl_tranmid"))
@@ -406,6 +419,8 @@ class App(tk.Tk):
         if r0.get("pl_name") and r0["pl_name"] != name:
             self.vars["target_name"].set(r0["pl_name"])
         self.q.put(f"Filled parameters for {r0['pl_name']}.\n")
+        if blank:
+            self.q.put(f"  NOT found, enter by hand: {', '.join(blank)}\n")
         self._warn_if_airmass_risky()
 
     def _warn_if_airmass_risky(self):
