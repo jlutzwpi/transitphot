@@ -561,8 +561,9 @@ class App(tk.Tk):
             if not (h > 0):
                 h_str = v.get("sensor_height_mm") or ""
                 h = float(h_str) if h_str else 0.0
-            if not (h > 0):
-                h = 15.7
+            # No made-up sensor size when nothing gives one: a guessed field
+            # height fails ASTAP as surely as a wrong one, while none lets
+            # `solve` find it (solve.solve_dir).
             # Show what's actually being used, not just use it silently -
             # only when the field is empty, so this never clobbers a value
             # someone deliberately typed to override the header.

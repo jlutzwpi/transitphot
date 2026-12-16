@@ -162,6 +162,63 @@ def solve_file(path: Path, astap: str, ra_deg: float | None = None,
     return inspect(path).has_wcs
 
 
+# Field heights to try when nothing says what the field is. ASTAP solves
+# when its hint is within about 0.6-1.4x the true height (measured on a
+# 0.175 deg WASP-12 field: 0.10-0.25 solved, 0.35 did not), so steps of
+# 1.4x always land one try inside that window, from 3 arcmin to 4 deg.
+FOV_LADDER = (0.05, 0.07, 0.1, 0.14, 0.2, 0.28, 0.4, 0.56, 0.8, 1.1, 1.6,
+              2.2, 3.1, 4.3)
+# Frames to spend the ladder on before giving up on finding the scale:
+# the first frames of a night can be clouded or trailed.
+LADDER_FRAMES = 3
+
+
+def header_fov_deg(path: Path) -> float | None:
+    """
+    Field height in degrees from FOCALLEN and XPIXSZ x NAXIS2, or None.
+    XPIXSZ is the pixel size after binning (SBIG/MaxIm convention, which
+    N.I.N.A. and TheSkyX follow), so NAXIS2 of the binned frame matches it.
+    """
+    from astropy.io import fits
+    try:
+        h = fits.getheader(path)
+        fl = float(h.get("FOCALLEN") or 0)
+        pix = float(h.get("YPIXSZ") or h.get("XPIXSZ") or 0)
+        ny = float(h.get("NAXIS2") or 0)
+    except Exception:                                    # noqa: BLE001
+        return None
+    if fl > 0 and pix > 0 and ny > 0:
+        return 57.29578 * pix * ny / 1000.0 / fl
+    return None
+
+
+def solved_fov_deg(path: Path) -> float | None:
+    """Field height in degrees measured from a frame's own solved WCS."""
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    from astropy.wcs.utils import proj_plane_pixel_scales
+    try:
+        h = fits.getheader(path)
+        scale = float(proj_plane_pixel_scales(WCS(h)).mean())
+        return scale * float(h["NAXIS2"])
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def _solve_with_ladder(path: Path, astap: str, ra_deg, dec_deg,
+                       radius_deg) -> bool:
+    """Try every FOV_LADDER height until one solves. Quiet: a miss at the
+    wrong scale is expected, not a failure worth printing."""
+    import contextlib
+    import io
+    for fov in FOV_LADDER:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok = solve_file(path, astap, ra_deg, dec_deg, radius_deg, fov)
+        if ok:
+            return True
+    return False
+
+
 def solve_dir(directory: Path, ra_deg: float | None = None,
               dec_deg: float | None = None, radius_deg: float = 10.0,
               fov_deg: float | None = None, skip_solved: bool = True
@@ -171,6 +228,16 @@ def solve_dir(directory: Path, ra_deg: float | None = None,
 
     Frames that already carry a WCS are skipped by default, so re-running
     after a partial failure only works on what's left.
+
+    ASTAP needs the field height to within about 40%, and left to itself
+    uses whatever its own settings hold (0.4 deg here), not the field in
+    the frame. So the height is, in order: the one given, the header's
+    (FOCALLEN and pixel size), or, failing both, found by trying a ladder
+    of heights on the first frames and measuring the solved one. Dennis
+    Conti's WASP-12 frames (TheSkyX, no FOCALLEN, 0.175 deg) failed every
+    solve that way while ASTAP on its own, set to 0.18 deg, solved them.
+    A given or header height that fails on the first frames is checked
+    the same way, since a stale value fails just as surely as none.
     """
     astap = find_astap()
     if not astap:
@@ -183,12 +250,46 @@ def solve_dir(directory: Path, ra_deg: float | None = None,
     if not paths:
         raise FileNotFoundError(f"No FITS files in {directory}")
 
+    todo = [p for p in paths if not (skip_solved and inspect(p).has_wcs)]
+    if not fov_deg and todo:
+        fov_deg = header_fov_deg(todo[0])
+        if fov_deg:
+            print(f"  field height {fov_deg:.3f} deg from the header "
+                  f"(FOCALLEN and pixel size)")
+    if not fov_deg:
+        print("  field height unknown (no --fov, and the header has no "
+              "FOCALLEN); searching for it on the first frames")
+    else:
+        print(f"  field height {fov_deg:.3f} deg passed to ASTAP")
+    # The scale is settled once a frame solves with it.
+    settled = False
+    ladder_left = LADDER_FRAMES
+
     solved = failed = 0
     for i, p in enumerate(paths, 1):
-        if skip_solved and inspect(p).has_wcs:
+        if skip_solved and p not in todo:
             solved += 1
             continue
-        ok = solve_file(p, astap, ra_deg, dec_deg, radius_deg, fov_deg)
+        ok = bool(fov_deg) and solve_file(p, astap, ra_deg, dec_deg,
+                                          radius_deg, fov_deg)
+        if not ok and not settled and ladder_left > 0:
+            ladder_left -= 1
+            ok = _solve_with_ladder(p, astap, ra_deg, dec_deg, radius_deg)
+            if ok:
+                found = solved_fov_deg(p)
+                if found:
+                    if fov_deg:
+                        print(f"  WARNING: {p.name} would not solve at the "
+                              f"{fov_deg:.3f} deg field height given, but "
+                              f"did at its measured {found:.3f} deg; using "
+                              f"that for the rest. Correct the FOV "
+                              f"setting if it is wrong for this camera.")
+                    else:
+                        print(f"  field height {found:.3f} deg, measured "
+                              f"from {p.name}; using it for the rest "
+                              f"(pass --fov {found:.2f} to skip the search)")
+                    fov_deg = found
+        settled = settled or (ok and bool(fov_deg))
         solved += ok
         failed += not ok
         if i % 25 == 0 or i == len(paths):
