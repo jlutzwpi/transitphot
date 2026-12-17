@@ -280,7 +280,9 @@ def nasa(name: str, log=print) -> tuple[dict | None, list[Ephemeris]]:
         f"SELECT {wanted} FROM pscomppars "
         f"WHERE UPPER(pl_name) = UPPER('{safe}')",
         f"SELECT {wanted} FROM pscomppars "
-        f"WHERE UPPER(pl_name) LIKE UPPER('{safe}%')",
+        # The space keeps a host star's name to its own planets: 'WASP-12%'
+        # would also take WASP-121 b to WASP-129 b, and picked WASP-124 b.
+        f"WHERE UPPER(pl_name) LIKE UPPER('{safe} %')",
     ]
     comp, ps, err = None, None, None
     try:

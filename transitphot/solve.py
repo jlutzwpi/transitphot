@@ -205,18 +205,121 @@ def solved_fov_deg(path: Path) -> float | None:
         return None
 
 
+def header_pointing(path: Path) -> tuple[float, float] | None:
+    """
+    Where the mount says the frame points, in degrees: OBJCTRA/OBJCTDEC
+    (sexagesimal, RA in hours) or RA/DEC (degrees when numeric). This is
+    what ASTAP on its own starts from, and it describes this frame, where
+    a typed-in target position can belong to some other target.
+    """
+    from astropy.io import fits
+    try:
+        h = fits.getheader(path)
+    except Exception:                                    # noqa: BLE001
+        return None
+    for rk, dk in (("OBJCTRA", "OBJCTDEC"), ("RA", "DEC")):
+        r, d = h.get(rk), h.get(dk)
+        if r is None or d is None:
+            continue
+        try:
+            if isinstance(r, str):
+                return _sexagesimal(r) * 15.0, _sexagesimal(d)
+            return float(r), float(d)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _sexagesimal(text: str) -> float:
+    parts = text.replace(":", " ").split()
+    sign = -1.0 if parts[0].startswith("-") else 1.0
+    vals = [abs(float(x)) for x in parts] + [0.0, 0.0]
+    if len(parts) == 1:
+        return sign * vals[0]
+    return sign * (vals[0] + vals[1] / 60.0 + vals[2] / 3600.0)
+
+
+def _sep_deg(ra1, dec1, ra2, dec2) -> float:
+    import math
+    r1, d1, r2, d2 = map(math.radians, (ra1, dec1, ra2, dec2))
+    c = (math.sin(d1) * math.sin(d2)
+         + math.cos(d1) * math.cos(d2) * math.cos(r1 - r2))
+    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
+
+
+def solved_centre(path: Path) -> tuple[float, float] | None:
+    """RA/Dec of the frame's middle pixel from its WCS."""
+    from astropy.io import fits
+    from astropy.wcs import WCS
+    try:
+        h = fits.getheader(path)
+        w = WCS(h)
+        ra, dec = w.all_pix2world((h["NAXIS1"] - 1) / 2,
+                                  (h["NAXIS2"] - 1) / 2, 0)
+        return float(ra), float(dec)
+    except Exception:                                    # noqa: BLE001
+        return None
+
+
+def _strip_wcs(path: Path) -> None:
+    """Take a rejected solution back out, so it isn't mistaken for a good
+    one on a re-run (solve skips frames that already carry a WCS)."""
+    from astropy.io import fits
+    prefixes = ("CTYPE", "CRPIX", "CRVAL", "CDELT", "CROTA", "CUNIT", "CD1_",
+                "CD2_", "PC1_", "PC2_", "PLTSOLVD", "A_", "B_", "AP_", "BP_")
+    with fits.open(path, mode="update",
+                   do_not_scale_image_data=True) as hdul:
+        h = hdul[0].header
+        for k in [k for k in h.keys() if k.startswith(prefixes)]:
+            del h[k]
+
+
+# A guess at the field height must not cost minutes: a right guess solves in
+# about a second, while a guess too small can grind ASTAP for over a minute.
+LADDER_TIMEOUT = 20
+# Common amateur fields first, then outward, so the usual case is quick.
+LADDER_ORDER = sorted(FOV_LADDER, key=lambda f: abs(f / 0.4 - 1)
+                      if f >= 0.4 else abs(0.4 / f - 1))
+
+
 def _solve_with_ladder(path: Path, astap: str, ra_deg, dec_deg,
-                       radius_deg) -> bool:
-    """Try every FOV_LADDER height until one solves. Quiet: a miss at the
-    wrong scale is expected, not a failure worth printing."""
+                       radius_deg) -> float | None:
+    """
+    Try FOV_LADDER heights until one solves and a second solve, hinted at a
+    different height, agrees on where and how big the field is. Returns the
+    measured height, or None.
+
+    The check is for false matches: with a wrong or far-off position and a
+    tiny hinted field, ASTAP can "solve" to a patch of sky that only shares
+    a few star patterns with the frame (Dennis's frames, hinted 60 deg off,
+    solved at 0.045 deg to a different spot every frame). A real solution
+    comes back the same from any hint within ASTAP's window; a chance match
+    of patterns at one scale does not repeat at another. Quiet throughout:
+    a miss at the wrong scale is expected, not a failure worth printing.
+    """
     import contextlib
     import io
-    for fov in FOV_LADDER:
-        with contextlib.redirect_stdout(io.StringIO()):
-            ok = solve_file(path, astap, ra_deg, dec_deg, radius_deg, fov)
-        if ok:
-            return True
-    return False
+    quiet = contextlib.redirect_stdout
+    for fov in LADDER_ORDER:
+        with quiet(io.StringIO()):
+            ok = solve_file(path, astap, ra_deg, dec_deg, radius_deg, fov,
+                            timeout=LADDER_TIMEOUT)
+        found = ok and solved_fov_deg(path)
+        first = ok and solved_centre(path)
+        if not (found and first):
+            if ok:
+                _strip_wcs(path)
+            continue
+        with quiet(io.StringIO()):
+            again = solve_file(path, astap, ra_deg, dec_deg, radius_deg,
+                               found * 1.25, timeout=LADDER_TIMEOUT)
+        second = again and solved_centre(path)
+        found2 = again and solved_fov_deg(path)
+        if (second and found2 and abs(found2 / found - 1) < 0.03
+                and _sep_deg(*first, *second) < 0.1 * found):
+            return found
+        _strip_wcs(path)
+    return None
 
 
 def solve_dir(directory: Path, ra_deg: float | None = None,
@@ -250,7 +353,40 @@ def solve_dir(directory: Path, ra_deg: float | None = None,
     if not paths:
         raise FileNotFoundError(f"No FITS files in {directory}")
 
-    todo = [p for p in paths if not (skip_solved and inspect(p).has_wcs)]
+    # Start ASTAP where the frames say the telescope pointed, as ASTAP on
+    # its own does. A typed-in target position far from that is a stale
+    # one (Dennis's run: RA/Dec fields 60 deg off WASP-12 gave no solves,
+    # then false ones), and run would refuse it anyway.
+    pointing = header_pointing(paths[0])
+    given = (ra_deg, dec_deg) if None not in (ra_deg, dec_deg) else None
+    if pointing and given:
+        off = _sep_deg(ra_deg, dec_deg, *pointing)
+        if off > 2.0:
+            print(f"  WARNING: the target RA/Dec given ({ra_deg:.4f}, "
+                  f"{dec_deg:.4f}) is {off:.0f} deg from where the frames "
+                  f"say the telescope pointed ({pointing[0]:.4f}, "
+                  f"{pointing[1]:.4f}). Solving near the telescope's "
+                  f"pointing; correct the target RA/Dec before running "
+                  f"photometry (it is likely left from another target).")
+            ra_deg, dec_deg = pointing
+    elif pointing:
+        ra_deg, dec_deg = pointing
+
+    def unsolved(p: Path) -> bool:
+        if not inspect(p).has_wcs:
+            return True
+        # A stored solution far from the frame's own pointing is a false
+        # one (from an earlier run hinted at the wrong place); solve again.
+        here, c = header_pointing(p), solved_centre(p)
+        if here and c and _sep_deg(*here, *c) > 2.0:
+            print(f"  {p.name}: its stored solution is "
+                  f"{_sep_deg(*here, *c):.0f} deg from its pointing; "
+                  f"solving it again")
+            _strip_wcs(p)
+            return True
+        return False
+
+    todo = [p for p in paths if not skip_solved or unsolved(p)]
     if not fov_deg and todo:
         fov_deg = header_fov_deg(todo[0])
         if fov_deg:
@@ -274,21 +410,27 @@ def solve_dir(directory: Path, ra_deg: float | None = None,
                                           radius_deg, fov_deg)
         if not ok and not settled and ladder_left > 0:
             ladder_left -= 1
-            ok = _solve_with_ladder(p, astap, ra_deg, dec_deg, radius_deg)
+            found = _solve_with_ladder(p, astap, ra_deg, dec_deg, radius_deg)
+            ok = bool(found)
+            if ok and fov_deg:
+                print(f"  WARNING: {p.name} would not solve at the "
+                      f"{fov_deg:.3f} deg field height given, but did at "
+                      f"its measured {found:.3f} deg; using that for the "
+                      f"rest. Correct the FOV setting if it is wrong for "
+                      f"this camera.")
+            elif ok:
+                print(f"  field height {found:.3f} deg, measured from "
+                      f"{p.name}; using it for the rest (pass --fov "
+                      f"{found:.2f} to skip the search)")
             if ok:
-                found = solved_fov_deg(p)
-                if found:
-                    if fov_deg:
-                        print(f"  WARNING: {p.name} would not solve at the "
-                              f"{fov_deg:.3f} deg field height given, but "
-                              f"did at its measured {found:.3f} deg; using "
-                              f"that for the rest. Correct the FOV "
-                              f"setting if it is wrong for this camera.")
-                    else:
-                        print(f"  field height {found:.3f} deg, measured "
-                              f"from {p.name}; using it for the rest "
-                              f"(pass --fov {found:.2f} to skip the search)")
-                    fov_deg = found
+                fov_deg = found
+        if ok and not settled and given:
+            c = solved_centre(p)
+            if c and _sep_deg(*given, *c) > 0.75 * fov_deg:
+                print(f"  WARNING: the target RA/Dec given ({given[0]:.4f}, "
+                      f"{given[1]:.4f}) is not in the solved field (centre "
+                      f"{c[0]:.4f}, {c[1]:.4f}); photometry will refuse it. "
+                      f"Look the target up again or correct the RA/Dec.")
         settled = settled or (ok and bool(fov_deg))
         solved += ok
         failed += not ok
