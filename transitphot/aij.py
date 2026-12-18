@@ -163,7 +163,7 @@ def write_settings(path: Path, *, target: str, lights: str, radec_name: str,
     if flip_bjd is not None:
         add("   Meridian Flip > Flip Time")
         add(f"                          {_hm(flip_bjd, off)}")
-        add("                          (from the frames' PIERSIDE headers)")
+        add("                          (from the frames' pier-side headers)")
     else:
         add("   Meridian Flip ........ none — the frames show no flip;")
         add("                          leave Meridian_Flip out of the detrend list")

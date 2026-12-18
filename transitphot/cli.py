@@ -17,6 +17,27 @@ from pathlib import Path
 import numpy as np
 
 
+def pier_side(hdr) -> str:
+    """
+    The pier side a frame records, lower case, or "" if none. PIERSIDE is
+    the ASCOM/N.I.N.A./MaxIm keyword. TheSkyX writes BTP ("Beyond the
+    pole", 1 or 0) instead (Dennis Conti's WASP-12 frames), so without
+    reading it every TheSkyX run fell back to the computed meridian
+    crossing. Beyond the pole is the OTA on the west side of the pier,
+    looking east, so 1 maps to ASCOM's "west"; only a change matters here.
+    """
+    side = str(hdr.get("PIERSIDE", "") or "").strip().lower()
+    if side:
+        return side
+    btp = hdr.get("BTP")
+    if btp is None or str(btp).strip() == "":
+        return ""
+    try:
+        return "west" if int(float(str(btp).strip())) else "east"
+    except ValueError:
+        return {"t": "west", "f": "east"}.get(str(btp).strip()[:1].lower(), "")
+
+
 def cmd_calibrate(args):
     from .calibrate import calibrate_night
     written = calibrate_night(
@@ -411,7 +432,7 @@ def cmd_run(args):
             ref_snapshot = (data, hdr, positions, (RADII[len(RADII)//2], R_IN, R_OUT))
         flux = ph.measure(data, positions, r_ap=RADII, r_in=R_IN, r_out=R_OUT)
         times.append(ph.frame_time(hdr))
-        piers.append(str(hdr.get("PIERSIDE", "") or "").strip().lower())
+        piers.append(pier_side(hdr))
         tflux.append(flux[:, 0])           # (n_radii,)
         cflux.append(flux[:, 1:])          # (n_radii, n_comps)
         n_done += 1
@@ -430,7 +451,7 @@ def cmd_run(args):
         a, b = piers[i - 1], piers[i]
         if a and b and a != b:
             flip_jd_hdr = 0.5 * (times[i - 1] + times[i])
-            print(f"Meridian flip from PIERSIDE headers: {a} -> {b} "
+            print(f"Meridian flip from the pier-side headers: {a} -> {b} "
                   f"between frames at JD {times[i-1]:.5f} and {times[i]:.5f}")
             break
     # Equally, if every frame records the SAME pier side, the mount did not
