@@ -310,9 +310,14 @@ def _solve_with_ladder(path: Path, astap: str, ra_deg, dec_deg,
             if ok:
                 _strip_wcs(path)
             continue
+        # Confirm at the measured height itself: the likeliest hint to solve
+        # a real field, and still a different one from the ladder's, unless
+        # the two nearly coincide. (1.25x the measured height failed the
+        # confirmation, and so the frame, on Dennis's ASTAP.)
+        hint2 = found if abs(found / fov - 1) > 0.05 else found * 1.15
         with quiet(io.StringIO()):
             again = solve_file(path, astap, ra_deg, dec_deg, radius_deg,
-                               found * 1.25, timeout=LADDER_TIMEOUT)
+                               hint2, timeout=LADDER_TIMEOUT)
         second = again and solved_centre(path)
         found2 = again and solved_fov_deg(path)
         if (second and found2 and abs(found2 / found - 1) < 0.03
@@ -392,6 +397,16 @@ def solve_dir(directory: Path, ra_deg: float | None = None,
         if fov_deg:
             print(f"  field height {fov_deg:.3f} deg from the header "
                   f"(FOCALLEN and pixel size)")
+    if not fov_deg and todo:
+        # A re-run: the frames already solved measure the field exactly.
+        # Searching afresh on the few left over (Dennis's frame 1, the one
+        # that failed the search the first time) only fails them again.
+        already = [p for p in paths if p not in todo][:5]
+        done = [f for f in map(solved_fov_deg, already) if f]
+        if done:
+            fov_deg = sorted(done)[len(done) // 2]
+            print(f"  field height {fov_deg:.3f} deg, measured from the "
+                  f"frames already solved")
     if not fov_deg:
         print("  field height unknown (no --fov, and the header has no "
               "FOCALLEN); searching for it on the first frames")
@@ -400,6 +415,7 @@ def solve_dir(directory: Path, ra_deg: float | None = None,
     # The scale is settled once a frame solves with it.
     settled = False
     ladder_left = LADDER_FRAMES
+    missed = []          # failed before the scale was settled: retry later
 
     solved = failed = 0
     for i, p in enumerate(paths, 1):
@@ -408,6 +424,8 @@ def solve_dir(directory: Path, ra_deg: float | None = None,
             continue
         ok = bool(fov_deg) and solve_file(p, astap, ra_deg, dec_deg,
                                           radius_deg, fov_deg)
+        if not ok and not settled:
+            missed.append(p)
         if not ok and not settled and ladder_left > 0:
             ladder_left -= 1
             found = _solve_with_ladder(p, astap, ra_deg, dec_deg, radius_deg)
@@ -436,4 +454,13 @@ def solve_dir(directory: Path, ra_deg: float | None = None,
         failed += not ok
         if i % 25 == 0 or i == len(paths):
             print(f"  {i}/{len(paths)} frames — {solved} solved, {failed} failed")
+
+    # Frames that failed while the field height was still being searched
+    # for get one more try at the height that worked for the rest.
+    retry = [p for p in missed if settled and not inspect(p).has_wcs]
+    for p in retry:
+        if solve_file(p, astap, ra_deg, dec_deg, radius_deg, fov_deg):
+            solved += 1
+            failed -= 1
+            print(f"  {p.name}: solved on a retry at {fov_deg:.3f} deg")
     return solved, failed
