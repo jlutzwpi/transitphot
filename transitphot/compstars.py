@@ -718,7 +718,10 @@ def stability_report(fluxes: np.ndarray) -> np.ndarray:
 
 def color_extinction_coefficient(comp_flux: np.ndarray, colors: np.ndarray,
                                  airmass: np.ndarray,
-                                 min_spread: float = 0.15) -> float | None:
+                                 min_spread: float = 0.15,
+                                 min_air_span: float = 0.2,
+                                 max_abs_k: float = 0.1,
+                                 say=None) -> float | None:
     """
     Measure tonight's color-dependent (second-order) extinction from the
     comparison stars' own mutual trends, independent of the target.
@@ -747,6 +750,13 @@ def color_extinction_coefficient(comp_flux: np.ndarray, colors: np.ndarray,
     span enough color (min_spread, in BP-RP) to measure it reliably — a
     tight color match is good for differential photometry but leaves
     nothing here to regress against.
+
+    It also returns None when the night's airmass range is under
+    min_air_span, or the fitted value is beyond max_abs_k. Real
+    second-order coefficients are a few hundredths of a magnitude per
+    airmass per unit color. On TOI-4012.01 (airmass 1.09-1.14) the
+    regression had nothing to lever against and returned -0.456, which
+    was then applied as an invented 889 ppm swing through the transit.
     """
     comp_flux = np.asarray(comp_flux, dtype=float)
     colors = np.asarray(colors, dtype=float)
@@ -756,6 +766,12 @@ def color_extinction_coefficient(comp_flux: np.ndarray, colors: np.ndarray,
     if n_stars < 3 or has_color.sum() < 3:
         return None
     if np.nanmax(colors[has_color]) - np.nanmin(colors[has_color]) < min_spread:
+        return None
+    air_span = float(np.nanmax(airmass) - np.nanmin(airmass))
+    if not np.isfinite(air_span) or air_span < min_air_span:
+        if say:
+            say(f"Color-dependent extinction not applied: airmass spans only "
+                f"{air_span:.2f} tonight (needs {min_air_span:.2f} to measure)")
         return None
 
     air_ref = float(np.nanmedian(airmass))
@@ -798,7 +814,15 @@ def color_extinction_coefficient(comp_flux: np.ndarray, colors: np.ndarray,
     denom = float(np.sum(x * x))
     if denom <= 0 or x.size < 10:
         return None
-    return float(np.sum(x * y) / denom)
+    k = float(np.sum(x * y) / denom)
+    if abs(k) > max_abs_k:
+        if say:
+            say(f"Color-dependent extinction not applied: fitted k''={k:+.3f} "
+                f"mag/airmass per BP-RP unit is not physical "
+                f"(|k''| > {max_abs_k}); the comparisons' trends are noise "
+                f"or systematics, not color extinction")
+        return None
+    return k
 
 
 def choose_ensemble(target_flux, comp_flux, out_of_transit,

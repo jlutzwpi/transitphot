@@ -759,7 +759,8 @@ def cmd_run(args):
         from .airmass import airmass_series as _air_for_color
         air_cc = _air_for_color(np.asarray(times, dtype=float), args.ra, args.dec,
                                 args.lat, args.lon, args.elevation)
-        k_color = cs.color_extinction_coefficient(cflux, colors, air_cc)
+        k_color = cs.color_extinction_coefficient(cflux, colors, air_cc,
+                                                  say=print)
         ok_c = np.isfinite(colors) & (weights > 0)
         if k_color is not None and tcol is not None and ok_c.any():
             ens_color = float(np.sum(colors[ok_c] * weights[ok_c])
@@ -792,6 +793,28 @@ def cmd_run(args):
             keep_t &= times <= t1 - args.trim_end / 1440.0
         print(f"Trimmed {int((~keep_t).sum())} point(s) from the session ends")
         times, norm, err = times[keep_t], norm[keep_t], err[keep_t]
+
+    # Windows the observer has judged bad from the plot (post-flip settling,
+    # a passing cloud the transparency cut let through). Given in BJD_TDB
+    # because that is the plot's axis; on TOI-4012.01 five frames just after
+    # a mid-transit flip dipped to 0.92 and pulled the limb-darkened fit 37
+    # min late, and there was no way to drop them short of editing the CSV.
+    if args.exclude_bjd:
+        from .timing import jd_utc_to_bjd_tdb as _to_bjd
+        t_bjd = _to_bjd(times, args.ra, args.dec,
+                        args.lat, args.lon, args.elevation)
+        keep_x = np.ones(len(times), bool)
+        for lo, hi in args.exclude_bjd:
+            lo, hi = min(lo, hi), max(lo, hi)
+            if lo < 2400000:
+                raise SystemExit(
+                    f"--exclude-bjd {lo} {hi}: give full BJD_TDB values "
+                    f"(e.g. 2461405.5646), not the plot's offset axis")
+            hit = (t_bjd >= lo) & (t_bjd <= hi)
+            print(f"Excluding {int(hit.sum())} point(s) in BJD_TDB "
+                  f"{lo:.5f}-{hi:.5f}")
+            keep_x &= ~hit
+        times, norm, err = times[keep_x], norm[keep_x], err[keep_x]
 
     good = ph.clean_curve(times, norm)
     if good.sum() < len(good):
@@ -1353,6 +1376,10 @@ def main():
                    help="discard this many minutes from the start of the run")
     r.add_argument("--trim-end", type=float, default=0.0, dest="trim_end",
                    help="discard this many minutes from the end of the run")
+    r.add_argument("--exclude-bjd", type=float, nargs=2, action="append",
+                   metavar=("START", "END"), dest="exclude_bjd",
+                   help="discard frames between two full BJD_TDB values, as "
+                        "read off the plot (repeat for more windows)")
     r.add_argument("--model", choices=["trapezoid", "ld", "both"],
                    default="trapezoid",
                    help="transit model: 'trapezoid' (robust, depth reads ~10%% "

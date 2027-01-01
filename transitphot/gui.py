@@ -61,6 +61,7 @@ class App(tk.Tk):
         self.model = tk.StringVar(value="both")
         self.min_transparency = tk.StringVar(value="0.6")
         self.trim_start = tk.StringVar(value="0")
+        self.exclude_bjd = tk.StringVar(value="")
         self.trim_end = tk.StringVar(value="0")
         self.proc: subprocess.Popen | None = None
         self.q: queue.Queue[str] = queue.Queue()
@@ -258,12 +259,20 @@ class App(tk.Tk):
             ttk.Label(f3, text=label).grid(row=r, column=0, sticky="w", **pad)
             ttk.Entry(f3, textvariable=var, width=10).grid(
                 row=r, column=1, sticky="w", **pad)
+        # Not saved with the settings: a window belongs to one night.
+        ttk.Label(f3, text="Exclude BJD_TDB windows").grid(
+            row=7, column=0, sticky="w", **pad)
+        ttk.Entry(f3, textvariable=self.exclude_bjd, width=42).grid(
+            row=7, column=1, columnspan=3, sticky="w", **pad)
         ttk.Label(f3, foreground="#555",
-                  text="Free duration is usually a mistake on ground-based "
+                  text="Full BJD_TDB from the plot, e.g. "
+                       "2461405.5646-2461405.5730; separate windows with "
+                       "commas. Cleared on restart.\n"
+                       "Free duration is usually a mistake on ground-based "
                        "data: the fit absorbs baseline curvature by\n"
                        "stretching the transit. Only release it with a long, "
                        "flat baseline on both sides."
-                  ).grid(row=7, column=0, columnspan=3, sticky="w", **pad)
+                  ).grid(row=8, column=0, columnspan=4, sticky="w", **pad)
 
         # --- action buttons ---
         bar = ttk.Frame(self)
@@ -635,6 +644,18 @@ class App(tk.Tk):
             val = var.get().strip()
             if val and float(val) > 0:
                 cmd += [flag, val]
+        for win in self.exclude_bjd.get().replace(";", ",").split(","):
+            win = win.strip()
+            if not win:
+                continue
+            parts = win.replace("-", " ").split()
+            if len(parts) != 2:
+                messagebox.showerror(
+                    "Exclude window",
+                    f"Couldn't read '{win}'. Use START-END in full BJD_TDB, "
+                    f"e.g. 2461405.5646-2461405.5730")
+                return
+            cmd += ["--exclude-bjd", parts[0], parts[1]]
         self._save()
         self.pending_plot = (self._results_dir()
                              / f"{name.replace(' ', '_')}.png")
